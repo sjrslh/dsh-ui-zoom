@@ -30,10 +30,12 @@ const bodyStyle = makeStyle();
 let fitWritten = "";
 const styleNode = { id: "", dataset: {}, get textContent() { return fitWritten; }, set textContent(v) { fitWritten = v; }, remove() {} };
 
+const wheelGuards = new Set();
 globalThis.window = {
 	__ModuleLoader__: { load: (definition) => { captured = definition; } },
-	addEventListener() {},
-	removeEventListener() {},
+	addEventListener(type, fn) { if (type === "wheel") wheelGuards.add(fn); },
+	removeEventListener(type, fn) { if (type === "wheel") wheelGuards.delete(fn); },
+	getComputedStyle: node => node.style,
 	setTimeout,
 	clearTimeout,
 	dispatchEvent() {},
@@ -112,12 +114,13 @@ const ctx = {
 	inject: (_deps, callback) => callback({ shortcuts: null }),
 };
 
+htmlStyle.overflow = "auto";
 bodyStyle.setProperty("overscroll-behavior", "contain");
 mod.apply(ctx);
 
 /* --- after apply with stored 1.5 ---------------------------------------- */
 assert.equal(htmlStyle.zoom, "1.5", "zoom should be restored from localStorage");
-assert.equal(htmlStyle.overflow, "", "0.4.5 no longer clips the root scroller");
+assert.equal(htmlStyle.overflow, "auto", "0.4.5 no longer clips the root scroller");
 assert.ok(fitWritten.includes("100vh / 1.5"), "root height is reclaimed as 100vh / s");
 assert.equal(htmlStyle.overscrollBehavior, "none");
 assert.equal(bodyStyle.overscrollBehavior, "none");
@@ -138,6 +141,26 @@ const mouse = new MouseEventStub();
 assert.equal(mouse.clientX, 200, "clientX is divided by the zoom factor");
 assert.equal(mouse.clientY, 100);
 
+// scrollTop and scrollHeight stay in native units even with the shim installed.
+const scroller = Object.assign(new ElementStub(), {
+	nodeType: 1, style: { overflowY: "auto" }, scrollHeight: 600, scrollTop: 300,
+});
+function prevented(target, deltaY, extra = {}) {
+	let blocked = false;
+	const event = { target, deltaY, cancelable: true, preventDefault() { blocked = true; }, ...extra };
+	for (const guard of wheelGuards) guard(event);
+	return blocked;
+}
+assert.equal(prevented(scroller, 1), true, "at 150% the native bottom must not scroll the page");
+assert.equal(prevented(scroller, -1), false, "can still scroll back up");
+assert.equal(prevented(scroller, 1, { ctrlKey: true }), false, "leave Ctrl+wheel to the zoom handler");
+assert.equal(prevented(scroller, 0, { deltaX: 1 }), false, "horizontal scrolling is unaffected");
+scroller.parentElement = Object.assign(new ElementStub(), {
+	nodeType: 1, style: { overflowY: "scroll" }, scrollHeight: 600, scrollTop: 50,
+});
+assert.equal(prevented(scroller, 1), false, "a scrollable parent can consume the wheel");
+scroller.parentElement = null;
+
 /* --- disabling the plugin must restore everything ------------------------ */
 cleanups[cleanups.length - 1]();
 
@@ -147,5 +170,16 @@ assert.equal(htmlStyle.overscrollBehavior, "", "root overscroll is released");
 assert.equal(bodyStyle.overscrollBehavior, "contain", "the app's own body style is restored");
 assert.equal(window.innerWidth, 1200, "shim removed: innerWidth is real again");
 assert.equal(el.clientWidth, 600, "shim removed: clientWidth is real again");
+
+assert.equal(htmlStyle.overflow, "auto", "do not clear host overflow on release");
+assert.equal(wheelGuards.size, 0, "remove the wheel guard on release");
+
+window.localStorage.setItem("dsh-ui-zoom:level", "0.75");
+mod.apply(ctx);
+assert.equal(wheelGuards.size, 1, "reinstall just one wheel guard");
+scroller.scrollTop = 240;
+assert.equal(prevented(scroller, 1), false, "at 75% the last 60px are still reachable");
+cleanups[cleanups.length - 1]();
+assert.equal(wheelGuards.size, 0);
 
 console.log("zoom test: ok");
